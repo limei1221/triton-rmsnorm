@@ -306,5 +306,6 @@ def bench_rms_norm(M, N, dtype, provider, mode='backward', eps=1e-5, device=DEVI
     return gbps(ms), gbps(max_ms), gbps(min_ms)
 
 
-test_rms_norm(1151, 8192, dtype=torch.float16)
-bench_rms_norm.run(save_path='.', print_data=True)
+if __name__ == '__main__':
+    test_rms_norm(1151, 8192, dtype=torch.float16)
+    bench_rms_norm.run(save_path='.', print_data=True)
