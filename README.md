@@ -1,70 +1,104 @@
+# Fused RMSNorm in Triton
 
+Fused RMSNorm forward and backward kernels written in Triton, with a
+correctness check against PyTorch and forward and backward benchmarks.
 
-## Triton RMSNorm
+![RMS backward benchmark](rms-norm-backward.png)
 
-Minimal fused RMSNorm forward/backward kernels written in Triton, with a
-correctness check against PyTorch and a simple performance benchmark.
+*Throughput for `M = 4096` rows, `float16`, higher is better. Each measurement includes the forward and backward pass.*
 
-The derivation is row‑wise; extending to batches just means applying it independently to each row.
+## Usage
 
-### Forward pass
-For input $\mathbf{x} \in \mathbb{R}^{N}$, the normalized output $\mathbf{y} \in \mathbb{R}^{N}$ is defined as:
-```math
-\mathbf{y} = \hat{\mathbf{x}} \odot \mathbf{w}, \quad
-  \text{where } \hat{\mathbf{x}} = r \mathbf{x} = \frac{\mathbf{x}}{RMS(\mathbf{x})}, \quad
-  RMS(\mathbf{x}) = \sqrt{\frac{1}{N} \sum_{i=1}^{N} x_i^2 + \epsilon}, \quad
-  r = \frac{1}{RMS(\mathbf{x})}
-```
+Requires a CUDA GPU and a PyTorch version that has `F.rms_norm` (2.4+).
 
-### Backward pass
-Given upstream gradient $\frac{dL}{d\mathbf{y}} =: d\mathbf{y}$.
-
-#### Grad w.r.t. $\mathbf{w}$:
-```math
-\frac{\partial L}{\partial \mathbf{w}} = d\mathbf{y} \odot \hat{\mathbf{x}}.
-```
-
-#### Grad w.r.t. $\hat{\mathbf{x}}$:
-```math
-\frac{\partial L}{\partial \hat{\mathbf{x}}} = d\mathbf{y} \odot \mathbf{w} \coloneqq \mathbf{g}.
-```
-
-#### Grad w.r.t. $\mathbf{x}$:
-
-Scalar $r$ derivative:
-```math
-\nabla_{\mathbf{x}} RMS(\mathbf{x}) = \frac{\mathbf{x}}{N\, RMS(\mathbf{x})}
-\;\Rightarrow\;
-\nabla_{\mathbf{x}} r = - \frac{\mathbf{x}}{N\, RMS(\mathbf{x})^3} = - \frac{r^3}{N}\, \mathbf{x}.
-```
-
-Differential of $\hat{\mathbf{x}}$:
-```math
-d\hat{\mathbf{x}} = r\, d\mathbf{x} + \mathbf{x}\, dr.
-```
-
-Use $dL = \mathbf{g}^{\top} d\hat{\mathbf{x}} = r\, \mathbf{g}^{\top} d\mathbf{x} + (\mathbf{g}^{\top} \mathbf{x})\, dr$ with $dr = (\nabla_{\mathbf{x}} r)^{\top} d\mathbf{x}$:
-```math
-dL = \left[ r\, \mathbf{g}^{\top} - \frac{r^3}{N} (\mathbf{g}^{\top} \mathbf{x}) \mathbf{x}^{\top} \right] d\mathbf{x}
-\;\Rightarrow\;
-\frac{\partial L}{\partial \mathbf{x}} = r\, \mathbf{g} - \frac{r^3}{N} \mathbf{x}\, (\mathbf{g}^{\top} \mathbf{x}).
-```
-
-### Setup
 ```bash
 pip install torch triton matplotlib
-```
-
-### Run
-```bash
 python rms-norm.py
 ```
-This will:
-- run a quick correctness test;
-- benchmark the backward pass for Triton vs Torch vs TorchCompiled;
-- write outputs next to the script:
-  - `rms-norm-backward.png`
-  - `rms-norm-backward.csv`
 
-### Benchmark
-![RMS backward benchmark](rms-norm-backward.png)
+This checks the outputs and gradients against PyTorch, then benchmarks Triton,
+Torch, and TorchCompiled. Results are written to the current directory as
+`rms-norm-forward` and `rms-norm-backward`, each as `.png` and `.csv`.
+
+## Math
+
+Everything below is for a single row $\mathbf{x} \in \mathbb{R}^{N}$. Rows are
+independent, except that they share $\mathbf{w}$, so its gradient is summed over
+all rows.
+
+### Forward pass
+
+First compute the scalar $r = 1 / \text{RMS}(\mathbf{x})$, then normalize and scale:
+
+```math
+r = \left( \frac{1}{N} \sum_{i=1}^{N} x_i^2 + \epsilon \right)^{-1/2},
+\qquad
+\hat{\mathbf{x}} = r\, \mathbf{x},
+\qquad
+\mathbf{y} = \hat{\mathbf{x}} \odot \mathbf{w}
+```
+
+The forward kernel saves $r$ for the backward pass.
+
+### Backward pass
+
+Given the upstream gradient $\mathbf{dy} = \partial L / \partial \mathbf{y}$, the
+kernel computes:
+
+```math
+\begin{aligned}
+\mathbf{dw} &= \mathbf{dy} \odot \hat{\mathbf{x}} \\
+\partial L / \partial \hat{\mathbf{x}} &= \mathbf{dy} \odot \mathbf{w} := \mathbf{g} \\
+\mathbf{dx} &= r\, \mathbf{g} - \frac{r^3}{N} (\mathbf{g} \cdot \mathbf{x})\, \mathbf{x}
+\end{aligned}
+```
+
+Both $\mathbf{dw}$ and
+$\mathbf{g}$ follow directly from $\mathbf{y} = \hat{\mathbf{x}} \odot \mathbf{w}$.
+
+#### Deriving dx
+
+Each $x_j$ affects the loss in two ways: directly through $\hat{x}_j = r x_j$, and
+through $r$, which scales every element of $\hat{\mathbf{x}}$.
+
+**Step 1: apply the chain rule.** Changing $x_j$ can change every $\hat{x}_i$, so sum
+over all of them:
+
+```math
+\frac{\partial L}{\partial x_j}
+= \sum_{i=1}^{N} g_i\, \frac{\partial \hat{x}_i}{\partial x_j}
+```
+
+Since $\hat{x}_i = r\, x_i$ and both factors can depend on $x_j$, use the product rule:
+
+```math
+\frac{\partial \hat{x}_i}{\partial x_j}
+= r\, \frac{\partial x_i}{\partial x_j} + x_i\, \frac{\partial r}{\partial x_j}
+```
+
+Here $\partial x_i / \partial x_j$ is 1 if $i = j$ and 0 otherwise, so only $r\, g_j$
+survives from the first term. In the second, $\partial r / \partial x_j$ does not
+depend on $i$, so it comes out of the sum and leaves
+$\sum_i g_i x_i = \mathbf{g} \cdot \mathbf{x}$:
+
+```math
+\frac{\partial L}{\partial x_j}
+= \underbrace{r\, g_j}_{\text{direct}}
++ \underbrace{(\mathbf{g} \cdot \mathbf{x})\, \frac{\partial r}{\partial x_j}}_{\text{through } r}
+```
+
+**Step 2: differentiate r.** Write $r = s^{-1/2}$ with $s = \frac{1}{N} \sum_i x_i^2 + \epsilon$:
+
+```math
+\frac{\partial r}{\partial x_j}
+= -\frac{1}{2} s^{-3/2} \cdot \frac{2 x_j}{N}
+= -\frac{r^3}{N}\, x_j
+```
+
+**Step 3: substitute.**
+
+```math
+\frac{\partial L}{\partial x_j} = r\, g_j - \frac{r^3}{N} (\mathbf{g} \cdot \mathbf{x})\, x_j
+```
+
+In vector form, this is the $\mathbf{dx}$ formula above.
