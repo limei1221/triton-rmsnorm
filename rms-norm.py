@@ -1,7 +1,10 @@
 # Modified from https://triton-lang.org/main/_downloads/935c0dd0fbeb4b2e69588471cbb2d4b2/05-layer-norm.py
+from pathlib import Path
+
 import torch
 import torch.nn.functional as F
 from matplotlib import pyplot as plt
+from torch.utils import cpp_extension
 
 import triton
 import triton.language as tl
@@ -189,6 +192,33 @@ class RMSNorm(torch.autograd.Function):
 
 rms_norm = RMSNorm.apply
 
+# CUDA C++ version of the kernels above. Compiled on first use, then cached.
+rms_norm_cuda_ext = cpp_extension.load(
+    name='rms_norm_cuda',
+    sources=[str(Path(__file__).resolve().with_name('rms-norm.cu'))],
+    extra_cuda_cflags=['-O3'])
+
+
+class RMSNormCUDA(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, weight, eps):
+        # kernels assume contiguous rows
+        x = x.contiguous()
+        y, rrms = rms_norm_cuda_ext.forward(x, weight, eps)
+        ctx.save_for_backward(x, weight, rrms)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w, rrms = ctx.saved_tensors
+        dx, dw = rms_norm_cuda_ext.backward(dy.contiguous(), x, w, rrms)
+        return dx, dw, None
+
+
+rms_norm_cuda = RMSNormCUDA.apply
+
+
 def pytorch_rms_norm(x, weight, eps=1e-5):
     """PyTorch reference implementation of RMS Norm."""
     return F.rms_norm(x, (x.size(-1),), weight=weight, eps=eps)
@@ -206,28 +236,18 @@ def test_rms_norm(M, N, dtype=torch.float16, eps=1e-5, device='cuda'):
     x = -2.3 + 0.5 * torch.randn(x_shape, dtype=dtype, device=device)
     dy = .1 * torch.randn_like(x)
     x.requires_grad_(True)
-    # forward pass
-    y_tri = rms_norm(x, weight, eps)
-    y_ref = pytorch_rms_norm(x, weight, eps).to(dtype)
-    y_compiled = pytorch_rms_norm_compiled(x, weight, eps).to(dtype)
-    # backward pass (triton)
-    y_tri.backward(dy, retain_graph=True)
-    dx_tri, dw_tri = [_.grad.clone() for _ in [x, weight]]
-    x.grad, weight.grad = None, None
-    # backward pass (torch)
-    y_ref.backward(dy, retain_graph=True)
-    dx_ref, dw_ref = [_.grad.clone() for _ in [x, weight]]
-    x.grad, weight.grad = None, None
-    # backward pass (torch compiled)
-    y_compiled.backward(dy, retain_graph=True)
-    dx_compiled, dw_compiled = [_.grad.clone() for _ in [x, weight]]
+    # PyTorch is the reference for the other implementations
+    results = []
+    for fn in [pytorch_rms_norm, rms_norm, rms_norm_cuda, pytorch_rms_norm_compiled]:
+        y = fn(x, weight, eps).to(dtype)
+        y.backward(dy)
+        results.append((y, x.grad, weight.grad))
+        x.grad, weight.grad = None, None
     # compare
-    assert torch.allclose(y_tri, y_ref, atol=1e-2, rtol=0)
-    assert torch.allclose(dx_tri, dx_ref, atol=1e-2, rtol=0)
-    assert torch.allclose(dw_tri, dw_ref, atol=1e-2, rtol=0)
-    assert torch.allclose(y_tri, y_compiled, atol=1e-2, rtol=0)
-    assert torch.allclose(dx_tri, dx_compiled, atol=1e-2, rtol=0)
-    assert torch.allclose(dw_tri, dw_compiled, atol=1e-2, rtol=0)
+    ref, *others = results
+    for other in others:
+        for actual, expected in zip(other, ref):
+            assert torch.allclose(actual, expected, atol=1e-2, rtol=0)
 
 
 @triton.testing.perf_report([
@@ -235,9 +255,9 @@ def test_rms_norm(M, N, dtype=torch.float16, eps=1e-5, device='cuda'):
         x_names=['N'],
         x_vals=[512 * i for i in range(2, 32)],
         line_arg='provider',
-        line_vals=['triton', 'torch', 'torch_compiled'],
-        line_names=['Triton', 'Torch', 'TorchCompiled'],
-        styles=[('blue', '-'), ('green', '-'), ('orange', '-')],
+        line_vals=['triton', 'cuda', 'torch', 'torch_compiled'],
+        line_names=['Triton', 'CUDA C++', 'Torch', 'TorchCompiled'],
+        styles=[('blue', '-'), ('red', '-'), ('green', '-'), ('orange', '-')],
         ylabel='GB/s',
         plot_name=f'rms-norm-{mode}',
         args={'M': 4096, 'dtype': torch.float16, 'mode': mode},
@@ -257,6 +277,9 @@ def bench_rms_norm(M, N, dtype, provider, mode='backward', eps=1e-5, device=DEVI
 
         if provider == "triton":
             return rms_norm(x, weight, eps)
+
+        if provider == "cuda":
+            return rms_norm_cuda(x, weight, eps)
 
         if provider == "torch":
             return pytorch_rms_norm(x, weight, eps)

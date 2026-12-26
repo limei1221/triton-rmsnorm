@@ -1,9 +1,10 @@
-# Fused RMSNorm in Triton
+# Fused RMSNorm in Triton and CUDA C++
 
-Fused RMSNorm forward and backward kernels written in Triton, with a
-correctness check against PyTorch and forward and backward benchmarks.
+Fused RMSNorm forward and backward kernels written in Triton (`rms-norm.py`) and
+CUDA C++ (`rms-norm.cu`), with a correctness check against PyTorch and forward and
+backward benchmarks. Both versions use the same algorithm.
 
-Throughput on an RTX 4090 with PyTorch 2.14.1 and Triton 3.8.0, for `M = 4096`
+Throughput on an RTX 4090 with PyTorch 2.14.1, Triton 3.8.0, and CUDA 13.2, for `M = 4096`
 rows in `float16`. Higher is better.
 
 **Forward**
@@ -15,19 +16,23 @@ rows in `float16`. Higher is better.
 ![RMSNorm backward benchmark](rms-norm-backward.png)
 
 At small `N`, the Triton backward numbers are limited by the CPU time needed to
-launch the kernels, not by the kernels themselves.
+launch the kernels, not by the kernels themselves. The CUDA C++ version has less
+launch overhead, so it is faster there. At large `N` the two perform about the same.
 
 ## Usage
 
-Requires a CUDA GPU and a PyTorch version that has `F.rms_norm` (2.4+).
+Requires a CUDA GPU and a PyTorch version that has `F.rms_norm` (2.4+). Compiling the
+CUDA C++ version also needs a C++ compiler and the CUDA toolkit (`nvcc`), with the
+same major version as `torch.version.cuda`.
 
 ```bash
-pip install torch triton matplotlib pandas
+pip install torch triton matplotlib pandas ninja
 python rms-norm.py
 ```
 
-This checks the outputs and gradients against PyTorch, then benchmarks Triton,
-Torch, and TorchCompiled. Results are written to the current directory as
+The first run takes about a minute longer, to compile `rms-norm.cu`. The script checks
+the outputs and gradients against PyTorch, then benchmarks Triton, CUDA C++, Torch,
+and TorchCompiled. Results are written to the current directory as
 `rms-norm-forward` and `rms-norm-backward`, each as `.png` and `.csv`.
 
 ## Math
@@ -48,12 +53,12 @@ r = \left( \frac{1}{N} \sum_{i=1}^{N} x_i^2 + \epsilon \right)^{-1/2},
 \mathbf{y} = \hat{\mathbf{x}} \odot \mathbf{w}
 ```
 
-The forward kernel saves $r$ for the backward pass.
+The forward kernels save $r$ for the backward pass.
 
 ### Backward pass
 
 Given the upstream gradient $\mathbf{dy} = \partial L / \partial \mathbf{y}$, the
-kernel computes:
+kernels compute:
 
 ```math
 \begin{aligned}
