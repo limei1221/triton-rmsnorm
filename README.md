@@ -10,11 +10,11 @@ rows in `float16`. Higher is better.
 
 **Forward**
 
-![RMSNorm forward benchmark](rms-norm-forward.png)
+![RMSNorm forward benchmark](images/rms-norm-forward.png)
 
 **Backward** (each measurement includes the forward and backward pass)
 
-![RMSNorm backward benchmark](rms-norm-backward.png)
+![RMSNorm backward benchmark](images/rms-norm-backward.png)
 
 At small `N`, the Triton backward numbers are limited by the CPU time needed to
 launch the kernels, not by the kernels themselves. The CUDA C++ version has less
@@ -33,8 +33,8 @@ python rms-norm.py
 
 The first run takes about 20 seconds longer, to compile the CUDA C++ version. The script checks
 the outputs and gradients against PyTorch, then benchmarks Triton, CUDA C++, Torch,
-and TorchCompiled. Results are written to the current directory as
-`rms-norm-forward` and `rms-norm-backward`, each as `.png` and `.csv`.
+and TorchCompiled. Results are written to `images/` as `rms-norm-forward` and
+`rms-norm-backward`, each as `.png` and `.csv`.
 
 ## Profiling
 
@@ -48,17 +48,15 @@ Record a trace of each version:
 
 ```bash
 N=1024
+mkdir -p profiles
 for version in triton cuda; do
     nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --force-overwrite=true \
-        -o rmsnorm-$version-$N python profile-rms-norm.py $version $N
+        -o profiles/rmsnorm-$version-$N python profile-rms-norm.py $version $N
 done
 ```
 
 `--trace=cuda,nvtx` records the kernels, CUDA API calls, and ranges. `--sample=none` and
 `--cpuctxsw=none` turn off CPU profiling, which isn't needed here and adds overhead.
-
-Don't publish the trace files: `nsys` saves environment variables in them, which can
-include API keys and tokens.
 
 Then print the reports:
 
@@ -66,7 +64,7 @@ Then print the reports:
 for report in nvtx_kern_sum:base nvtx_pushpop_sum nvtx_gpu_proj_sum; do
     for version in triton cuda; do
         nsys stats --force-export=true --timeunit usec --report $report \
-            rmsnorm-$version-$N.nsys-rep
+            profiles/rmsnorm-$version-$N.nsys-rep
     done
 done
 ```
@@ -82,7 +80,7 @@ Compare the `triton` and `cuda` rows, and ignore the `warmup` ones:
 If a pass takes much longer in `nvtx_gpu_proj_sum` than its kernels add up to in
 `nvtx_kern_sum`, the GPU is waiting for the CPU to launch the next kernel.
 
-To see the timelines, open the `.nsys-rep` files in the Nsight Systems app.
+To see the timelines, open the `.nsys-rep` files from `profiles/` in the Nsight Systems app.
 
 ### Results
 
@@ -103,10 +101,13 @@ python profile-rms-norm.py triton 1024
 | Backward | 190 | 120 | 556 | 521 |
 | Total | 275 | 161 | 888 | 812 |
 
-Every pass here starts with an idle GPU, so its launch cost counts in full. The benchmark
-launches passes back to back, so at large `N` the GPU is still busy with one pass while
-the CPU launches the next. That hides the launch cost, which is why the two versions are
-about equal there.
+The table shows how long a single pass takes. Each pass starts with an idle GPU,
+so the measured time includes the wait for the CPU to launch the first kernel.
+
+The throughput benchmark runs passes back to back. When `N` is large, the CPU
+can queue the next pass while the GPU is still running the current one. That
+leaves the GPU little or no time waiting between passes, so Triton and CUDA C++
+achieve similar throughput even though Triton takes longer to launch each pass.
 
 #### Breakdown
 
@@ -156,6 +157,24 @@ in the reports.
 - **CPU time** is about the same for both values of `N` with CUDA C++. With Triton it
   varies a lot from pass to pass, for example from 220 to 440 µs for backward at
   `N = 1024`.
+
+#### Timelines
+
+A few passes at `N = 1024` in Nsight Systems, starting with the last warmup pass. The
+`Kernel` row shows when the GPU is busy. The `NVTX` row under `CUDA HW` shows the GPU time
+of each pass, including gaps, and the one under `python` shows the CPU time. The two
+screenshots use different time scales, so compare the times on the ranges, not their widths.
+
+**Triton**
+
+![Triton timeline at N = 1024](images/rms-norm-timeline-triton-1024.png)
+
+**CUDA C++**
+
+![CUDA C++ timeline at N = 1024](images/rms-norm-timeline-cuda-1024.png)
+
+In both versions the GPU is idle most of the time, waiting for the CPU to launch the next
+kernel. The waits are longer with Triton.
 
 ## Math
 
