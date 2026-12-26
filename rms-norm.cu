@@ -1,17 +1,17 @@
 // CUDA C++ version of the Triton kernels in rms-norm.py, using the same algorithm:
 // one block per row, with partial weight gradients accumulated under per-group locks.
-// rms-norm.py compiles this file on first use with torch.utils.cpp_extension.load.
-#include <ATen/ATen.h>
-#include <torch/csrc/utils/pybind.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
+// This file has the kernels and the functions that launch them. rms-norm.cpp calls
+// those functions and connects them to PyTorch.
+#include <c10/core/ScalarType.h>
+#include <c10/util/Exception.h>
 
 #include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <tuple>
+#include <initializer_list>
+#include <type_traits>
 
 namespace {
 
@@ -203,7 +203,7 @@ int threads_per_row(int64_t N) {
 
 // Call fn(T{}, VEC) with the kernel element type for dtype and the widest usable VEC
 template <typename F>
-void dispatch(at::ScalarType dtype, int64_t N, std::initializer_list<const void*> ptrs, F&& fn) {
+void dispatch(c10::ScalarType dtype, int64_t N, std::initializer_list<const void*> ptrs, F&& fn) {
   auto with_type = [&](auto t) {
     constexpr int VEC = 16 / sizeof(t);
     bool aligned = N % VEC == 0;
@@ -212,9 +212,9 @@ void dispatch(at::ScalarType dtype, int64_t N, std::initializer_list<const void*
     else fn(t, std::integral_constant<int, 1>{});
   };
   switch (dtype) {
-    case at::kHalf: return with_type(__half{});
-    case at::kBFloat16: return with_type(__nv_bfloat16{});
-    case at::kFloat: return with_type(float{});
+    case c10::ScalarType::Half: return with_type(__half{});
+    case c10::ScalarType::BFloat16: return with_type(__nv_bfloat16{});
+    case c10::ScalarType::Float: return with_type(float{});
     default: TORCH_CHECK(false, "rms_norm: unsupported dtype ", dtype);
   }
 }
@@ -230,88 +230,46 @@ void dispatch_chunks(int64_t N, int threads, F&& fn) {
   else fn(std::integral_constant<int, 8>{});
 }
 
-void check_input(const at::Tensor& t, const at::Tensor& x, const char* name) {
-  TORCH_CHECK(t.is_cuda() && t.device() == x.device(), name, " must be on the same CUDA device as x");
-  TORCH_CHECK(t.is_contiguous(), name, " must be contiguous");
-}
-
 void check_kernel_launch() {
   const cudaError_t err = cudaGetLastError();
   TORCH_CHECK(err == cudaSuccess, "rms_norm: kernel launch failed: ", cudaGetErrorString(err));
 }
 
-// Returns y and the 1/rms of each row, which the backward pass needs
-std::tuple<at::Tensor, at::Tensor> forward(const at::Tensor& x, const at::Tensor& w, double eps) {
-  TORCH_CHECK(x.dim() >= 1 && x.numel() > 0, "x must not be empty");
-  const int64_t N = x.size(-1), M = x.numel() / N;
-  check_input(x, x, "x");
-  check_input(w, x, "weight");
-  TORCH_CHECK(w.dim() == 1 && w.size(0) == N && w.dtype() == x.dtype(), "weight must match x");
+}  // namespace
 
-  const c10::cuda::CUDAGuard guard(x.device());
-  at::Tensor y = at::empty_like(x);
-  at::Tensor rrms = at::empty({M}, x.options().dtype(at::kFloat));
-  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-  dispatch(x.scalar_type(), N, {x.const_data_ptr(), w.const_data_ptr(), y.const_data_ptr()}, [&](auto t, auto vec) {
+// The launch functions below are declared in rms-norm.cpp. Tensor data is passed as
+// void* with elements of type dtype.
+
+void launch_forward(c10::ScalarType dtype, const void* x, void* y, const void* w, float* rrms, int64_t M, int64_t N,
+                    float eps, cudaStream_t stream) {
+  dispatch(dtype, N, {x, y, w}, [&](auto t, auto vec) {
     using T = decltype(t);
     constexpr int VEC = decltype(vec)::value;
     const int threads = threads_per_row(N);
     dispatch_chunks<VEC>(N, threads, [&](auto chunks) {
       rms_norm_fwd_kernel<T, VEC, decltype(chunks)::value><<<M, threads, 0, stream>>>(
-          static_cast<const T*>(x.const_data_ptr()), static_cast<T*>(y.mutable_data_ptr()),
-          static_cast<const T*>(w.const_data_ptr()), rrms.mutable_data_ptr<float>(), N, eps);
+          static_cast<const T*>(x), static_cast<T*>(y), static_cast<const T*>(w), rrms, N, eps);
     });
   });
   check_kernel_launch();
-  return {y, rrms};
 }
 
-// Returns dx and dw
-std::tuple<at::Tensor, at::Tensor> backward(const at::Tensor& dy, const at::Tensor& x, const at::Tensor& w,
-                                            const at::Tensor& rrms) {
-  const int64_t N = x.size(-1), M = x.numel() / N;
-  check_input(x, x, "x");
-  check_input(w, x, "weight");
-  check_input(dy, x, "dy");
-  check_input(rrms, x, "rrms");
-  TORCH_CHECK(dy.sizes() == x.sizes() && dy.dtype() == x.dtype(), "dy must match x");
-  TORCH_CHECK(w.dim() == 1 && w.size(0) == N && w.dtype() == x.dtype(), "weight must match x");
-  TORCH_CHECK(rrms.numel() == M && rrms.scalar_type() == at::kFloat, "rrms must have one float per row");
-  // Same heuristic as the Triton version
-  const int64_t group_size = N <= 1024 ? 256 : N <= 4096 ? 128 : N <= 8192 ? 96 : 64;
-
-  const c10::cuda::CUDAGuard guard(x.device());
-  at::Tensor locks = at::zeros({2 * group_size}, x.options().dtype(at::kInt));
-  at::Tensor partial_dw = at::zeros({group_size, N}, x.options());
-  at::Tensor dx = at::empty_like(x);
-  at::Tensor dw = at::empty_like(w);
-  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-  dispatch(x.scalar_type(), N,
-           {x.const_data_ptr(), w.const_data_ptr(), dy.const_data_ptr(), dx.const_data_ptr(), dw.const_data_ptr(),
-            partial_dw.const_data_ptr()},
-           [&](auto t, auto vec) {
+// partial_dw has group_size rows of N elements. locks has 2 * group_size elements, all 0.
+void launch_backward(c10::ScalarType dtype, void* dx, void* dw, void* partial_dw, const void* dy, const void* x,
+                     const void* w, const float* rrms, int* locks, int64_t M, int64_t N, int64_t group_size,
+                     cudaStream_t stream) {
+  dispatch(dtype, N, {dx, dw, partial_dw, dy, x, w}, [&](auto t, auto vec) {
     using T = decltype(t);
     constexpr int VEC = decltype(vec)::value;
     constexpr int DW_THREADS = 128;
     const int threads = threads_per_row(N);
     dispatch_chunks<VEC>(N, threads, [&](auto chunks) {
       rms_norm_bwd_dx_kernel<T, VEC, decltype(chunks)::value><<<M, threads, 0, stream>>>(
-          static_cast<T*>(dx.mutable_data_ptr()), static_cast<const T*>(dy.const_data_ptr()),
-          static_cast<T*>(partial_dw.mutable_data_ptr()), static_cast<const T*>(x.const_data_ptr()),
-          static_cast<const T*>(w.const_data_ptr()), rrms.const_data_ptr<float>(), locks.mutable_data_ptr<int>(), N,
-          group_size);
+          static_cast<T*>(dx), static_cast<const T*>(dy), static_cast<T*>(partial_dw), static_cast<const T*>(x),
+          static_cast<const T*>(w), rrms, locks, N, group_size);
     });
     rms_norm_bwd_dw_kernel<T, VEC><<<(N / VEC + DW_THREADS - 1) / DW_THREADS, DW_THREADS, 0, stream>>>(
-        static_cast<const T*>(partial_dw.const_data_ptr()), static_cast<T*>(dw.mutable_data_ptr()),
-        std::min(group_size, M), N);
+        static_cast<const T*>(partial_dw), static_cast<T*>(dw), std::min(group_size, M), N);
   });
   check_kernel_launch();
-  return {dx, dw};
-}
-
-}  // namespace
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("forward", &forward);
-  m.def("backward", &backward);
 }

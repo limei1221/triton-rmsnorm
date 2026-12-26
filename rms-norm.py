@@ -195,7 +195,8 @@ rms_norm = RMSNorm.apply
 # CUDA C++ version of the kernels above. Compiled on first use, then cached.
 rms_norm_cuda_ext = cpp_extension.load(
     name='rms_norm_cuda',
-    sources=[str(Path(__file__).resolve().with_name('rms-norm.cu'))],
+    sources=[str(Path(__file__).resolve().with_name(f)) for f in ('rms-norm.cpp', 'rms-norm.cu')],
+    extra_cflags=['-O3'],
     extra_cuda_cflags=['-O3'])
 
 

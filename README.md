@@ -1,8 +1,9 @@
 # Fused RMSNorm in Triton and CUDA C++
 
 Fused RMSNorm forward and backward kernels written in Triton (`rms-norm.py`) and
-CUDA C++ (`rms-norm.cu`), with a correctness check against PyTorch and forward and
-backward benchmarks. Both versions use the same algorithm.
+CUDA C++ (kernels in `rms-norm.cu`, PyTorch bindings in `rms-norm.cpp`), with a
+correctness check against PyTorch and forward and backward benchmarks. Both versions
+use the same algorithm.
 
 Throughput on an RTX 4090 with PyTorch 2.14.1, Triton 3.8.0, and CUDA 13.2, for `M = 4096`
 rows in `float16`. Higher is better.
@@ -30,7 +31,7 @@ pip install torch triton matplotlib pandas ninja
 python rms-norm.py
 ```
 
-The first run takes about a minute longer, to compile `rms-norm.cu`. The script checks
+The first run takes about 20 seconds longer, to compile the CUDA C++ version. The script checks
 the outputs and gradients against PyTorch, then benchmarks Triton, CUDA C++, Torch,
 and TorchCompiled. Results are written to the current directory as
 `rms-norm-forward` and `rms-norm-backward`, each as `.png` and `.csv`.
