@@ -1,7 +1,7 @@
 # Fused RMSNorm in Triton and CUDA C++
 
-Fused RMSNorm forward and backward kernels written in Triton (`rms-norm.py`) and
-CUDA C++ (kernels in `rms-norm.cu`, PyTorch bindings in `rms-norm.cpp`), with a
+Fused RMSNorm forward and backward kernels written in Triton (`rms_norm.py`) and
+CUDA C++ (kernels in `rms_norm.cu`, PyTorch bindings in `rms_norm.cpp`), with a
 correctness check against PyTorch and forward and backward benchmarks. Both versions
 use the same algorithm.
 
@@ -28,7 +28,7 @@ same major version as `torch.version.cuda`.
 
 ```bash
 pip install torch triton matplotlib pandas ninja
-python rms-norm.py
+python rms_norm.py
 ```
 
 The first run takes about 20 seconds longer, to compile the CUDA C++ version. The script checks
@@ -121,7 +121,7 @@ In vector form, this is the $\mathbf{dx}$ formula above.
 
 ## Profiling
 
-The benchmark shows which version is faster. To see why, `profile-rms-norm.py` runs
+The benchmark shows which version is faster. To see why, `profile_rms_norm.py` runs
 either the Triton or the CUDA C++ version for one value of `N`, with each forward and
 backward pass in its own NVTX range, so that
 [Nsight Systems](https://developer.nvidia.com/nsight-systems) can report on them
@@ -134,7 +134,7 @@ N=1024
 mkdir -p profiles
 for version in triton cuda; do
     nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --force-overwrite=true \
-        -o profiles/rmsnorm-$version-$N python profile-rms-norm.py $version $N
+        -o profiles/rmsnorm-$version-$N python profile_rms_norm.py $version $N
 done
 ```
 
@@ -175,7 +175,7 @@ This is the time from calling a pass until the GPU has finished it. The script p
 so run it without `nsys` to leave out the tracing overhead:
 
 ```bash
-python profile-rms-norm.py triton 1024
+python profile_rms_norm.py triton 1024
 ```
 
 | | Triton, `N = 1024` | CUDA C++, `N = 1024` | Triton, `N = 15872` | CUDA C++, `N = 15872` |

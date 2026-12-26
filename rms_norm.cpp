@@ -1,6 +1,6 @@
 // PyTorch side of the CUDA C++ version: checks the inputs, allocates the outputs, and
-// exposes forward and backward to Python. The kernels are in rms-norm.cu.
-// rms-norm.py compiles both files on first use with torch.utils.cpp_extension.load.
+// exposes forward and backward to Python. The kernels are in rms_norm.cu.
+// rms_norm.py compiles both files on first use with torch.utils.cpp_extension.load.
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -8,7 +8,7 @@
 
 #include <tuple>
 
-// Defined in rms-norm.cu
+// Defined in rms_norm.cu
 void launch_forward(c10::ScalarType dtype, const void* x, void* y, const void* w, float* rrms, int64_t M, int64_t N,
                     float eps, cudaStream_t stream);
 void launch_backward(c10::ScalarType dtype, void* dx, void* dw, void* partial_dw, const void* dy, const void* x,

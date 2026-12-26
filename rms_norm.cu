@@ -1,6 +1,6 @@
-// CUDA C++ version of the Triton kernels in rms-norm.py, using the same algorithm:
+// CUDA C++ version of the Triton kernels in rms_norm.py, using the same algorithm:
 // one block per row, with partial weight gradients accumulated under per-group locks.
-// This file has the kernels and the functions that launch them. rms-norm.cpp calls
+// This file has the kernels and the functions that launch them. rms_norm.cpp calls
 // those functions and connects them to PyTorch.
 #include <c10/core/ScalarType.h>
 #include <c10/util/Exception.h>
@@ -237,7 +237,7 @@ void check_kernel_launch() {
 
 }  // namespace
 
-// The launch functions below are declared in rms-norm.cpp. Tensor data is passed as
+// The launch functions below are declared in rms_norm.cpp. Tensor data is passed as
 // void* with elements of type dtype.
 
 void launch_forward(c10::ScalarType dtype, const void* x, void* y, const void* w, float* rrms, int64_t M, int64_t N,

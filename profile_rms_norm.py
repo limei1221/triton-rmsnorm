@@ -2,19 +2,13 @@
 
 See the Profiling section in README.md for how to use it.
 """
-import importlib.util
 import sys
 import time
-from pathlib import Path
 from statistics import median
 
 import torch
 
-# rms-norm.py has a hyphen in its name, so it can't be imported with an import statement
-spec = importlib.util.spec_from_file_location('rms_norm', Path(__file__).with_name('rms-norm.py'))
-rms = importlib.util.module_from_spec(spec)
-sys.modules['rms_norm'] = rms
-spec.loader.exec_module(rms)
+import rms_norm as rms
 
 M, STEPS, WARMUP_STEPS = 4096, 100, 10
 VERSIONS = {'triton': rms.rms_norm, 'cuda': rms.rms_norm_cuda}
