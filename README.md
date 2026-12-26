@@ -39,27 +39,35 @@ and TorchCompiled. Results are written to the current directory as
 ## Profiling
 
 The benchmark shows which version is faster. To see why, `profile-rms-norm.py` runs
-the Triton and CUDA C++ versions for one value of `N`, with each forward and backward
-pass in its own NVTX range, so that
+either the Triton or the CUDA C++ version for one value of `N`, with each forward and
+backward pass in its own NVTX range, so that
 [Nsight Systems](https://developer.nvidia.com/nsight-systems) can report on them
 separately. It needs the `nsys` command.
 
-Record a trace:
+Record a trace of each version:
 
 ```bash
 N=1024
-nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --force-overwrite=true \
-    -o rmsnorm-$N python profile-rms-norm.py $N
+for version in triton cuda; do
+    nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --force-overwrite=true \
+        -o rmsnorm-$version-$N python profile-rms-norm.py $version $N
+done
 ```
 
 `--trace=cuda,nvtx` records the kernels, CUDA API calls, and ranges. `--sample=none` and
 `--cpuctxsw=none` turn off CPU profiling, which isn't needed here and adds overhead.
 
+Don't publish the trace files: `nsys` saves environment variables in them, which can
+include API keys and tokens.
+
 Then print the reports:
 
 ```bash
 for report in nvtx_kern_sum:base nvtx_pushpop_sum nvtx_gpu_proj_sum; do
-    nsys stats --force-export=true --timeunit usec --report $report rmsnorm-$N.nsys-rep
+    for version in triton cuda; do
+        nsys stats --force-export=true --timeunit usec --report $report \
+            rmsnorm-$version-$N.nsys-rep
+    done
 done
 ```
 
@@ -74,27 +82,80 @@ Compare the `triton` and `cuda` rows, and ignore the `warmup` ones:
 If a pass takes much longer in `nvtx_gpu_proj_sum` than its kernels add up to in
 `nvtx_kern_sum`, the GPU is waiting for the CPU to launch the next kernel.
 
-To see the timeline, open `rmsnorm-$N.nsys-rep` in the Nsight Systems app.
+To see the timelines, open the `.nsys-rep` files in the Nsight Systems app.
 
-### Example
+### Results
 
-Median times in µs for the backward pass, on the same machine as the benchmarks:
+Median times in µs over 100 passes, on the same machine as the benchmarks.
+
+#### End-to-end time
+
+This is the time from calling a pass until the GPU has finished it. The script prints it,
+so run it without `nsys` to leave out the tracing overhead:
+
+```bash
+python profile-rms-norm.py triton 1024
+```
 
 | | Triton, `N = 1024` | CUDA C++, `N = 1024` | Triton, `N = 15872` | CUDA C++, `N = 15872` |
 |---|---|---|---|---|
-| `dx` kernel | 24 | 29 | 433 | 442 |
-| `dw` kernel | 5 | 18 | 3 | 6 |
-| CPU time | 367 | 141 | 221 | 139 |
-| GPU time, including gaps | 194 | 86 | 520 | 485 |
+| Forward | 85 | 41 | 332 | 292 |
+| Backward | 190 | 120 | 556 | 521 |
+| Total | 275 | 161 | 888 | 812 |
 
-The `vectorized_elementwise_kernel` rows in the reports are PyTorch zeroing the buffers
-for the locks and the partial sums.
+Every pass here starts with an idle GPU, so its launch cost counts in full. The benchmark
+launches passes back to back, so at large `N` the GPU is still busy with one pass while
+the CPU launches the next. That hides the launch cost, which is why the two versions are
+about equal there.
 
-At `N = 1024`, the kernels take only a small part of the backward pass. The rest is
-launch overhead, which is higher for Triton. At `N = 15872`, the kernels take most of
-the time, and the two versions are close.
+#### Breakdown
 
-Tracing slows down every launch, so use the benchmark to compare overall speed.
+These times are from the `nsys` traces. Tracing slows down every launch, so the CPU times
+and gaps are longer than in a normal run.
+
+The CPU launches kernels without waiting for them to finish, so the CPU and GPU are
+partly busy at the same time. That overlap counts only once in the total:
+
+> total time = CPU time + kernel time − overlap
+
+**Forward**
+
+| | Triton, `N = 1024` | CUDA C++, `N = 1024` | Triton, `N = 15872` | CUDA C++, `N = 15872` |
+|---|---|---|---|---|
+| Kernel (GPU) | 6.4 | 6.2 | 267.1 | 266.4 |
+| CPU time | 142.5 | 42.7 | 88.1 | 42.0 |
+| Overlap | 6.4 | 6.2 | 13.7 | 10.2 |
+| **Total time** | **142.5** | **42.7** | **341.7** | **298.2** |
+
+**Backward**
+
+| | Triton, `N = 1024` | CUDA C++, `N = 1024` | Triton, `N = 15872` | CUDA C++, `N = 15872` |
+|---|---|---|---|---|
+| Zeroing buffers | 2.0 | 2.0 | 3.1 | 3.1 |
+| `dx` kernel | 23.8 | 29.2 | 432.7 | 441.8 |
+| `dw` kernel | 5.4 | 18.0 | 2.8 | 5.7 |
+| All kernels | 31.2 | 49.2 | 438.6 | 450.7 |
+| Gaps between kernels | 162.6 | 35.6 | 81.3 | 34.1 |
+| GPU time, including gaps | 194.1 | 84.8 | 520.2 | 485.1 |
+| CPU time | 366.5 | 139.3 | 220.9 | 139.9 |
+| Overlap | 31.2 | 42.8 | 73.3 | 44.9 |
+| **Total time** | **366.5** | **145.9** | **587.3** | **546.6** |
+
+Each row is a separate median, so the rows don't add up exactly. "Zeroing buffers" is
+PyTorch clearing the locks and partial sums, shown as `vectorized_elementwise_kernel`
+in the reports.
+
+- **Overlap:** at `N = 1024`, all or nearly all of the GPU work finishes while the CPU is
+  still busy, so the CPU time sets the total. At `N = 15872`, the CPU finishes early and
+  the GPU runs on alone for most of the pass.
+- **Forward:** the kernels take the same time in both versions. Triton needs more CPU
+  time to launch its kernel.
+- **Backward:** Triton's kernels are faster, mostly because of `dw` at `N = 1024` and
+  `dx` at `N = 15872`. But the GPU waits longer between them, so the whole pass takes
+  longer on the GPU.
+- **CPU time** is about the same for both values of `N` with CUDA C++. With Triton it
+  varies a lot from pass to pass, for example from 220 to 440 µs for backward at
+  `N = 1024`.
 
 ## Math
 

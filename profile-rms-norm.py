@@ -1,10 +1,12 @@
-"""Run the Triton and CUDA C++ versions under NVTX ranges, for Nsight Systems.
+"""Run the Triton or CUDA C++ version under NVTX ranges, for Nsight Systems.
 
 See the Profiling section in README.md for how to use it.
 """
 import importlib.util
 import sys
+import time
 from pathlib import Path
+from statistics import median
 
 import torch
 
@@ -15,22 +17,29 @@ sys.modules['rms_norm'] = rms
 spec.loader.exec_module(rms)
 
 M, STEPS, WARMUP_STEPS = 4096, 100, 10
+VERSIONS = {'triton': rms.rms_norm, 'cuda': rms.rms_norm_cuda}
+
+
+def timed(range_name, fn):
+    """Run fn in an NVTX range. Return its result and the time in µs until the GPU is done."""
+    # Start with an idle GPU, so that the CPU time of the range is the launch cost, not
+    # time spent waiting for earlier kernels
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    with torch.cuda.nvtx.range(range_name):
+        result = fn()
+    torch.cuda.synchronize()
+    return result, (time.perf_counter() - start) * 1e6
 
 
 def step(name, fn, x, weight, dy, eps=1e-5):
     x.grad, weight.grad = None, None
-    # Synchronize between ranges, so that each one starts with an idle GPU and its CPU
-    # time is the launch cost, not time spent waiting for earlier kernels
-    torch.cuda.synchronize()
-    with torch.cuda.nvtx.range(f'{name} forward'):
-        y = fn(x, weight, eps)
-    torch.cuda.synchronize()
-    with torch.cuda.nvtx.range(f'{name} backward'):
-        y.backward(dy)
-    torch.cuda.synchronize()
+    y, forward_us = timed(f'{name} forward', lambda: fn(x, weight, eps))
+    _, backward_us = timed(f'{name} backward', lambda: y.backward(dy))
+    return forward_us, backward_us, forward_us + backward_us
 
 
-def main(N, dtype=torch.float16, device='cuda'):
+def main(name, N, dtype=torch.float16, device='cuda'):
     # Run backward on this thread. NVTX ranges are per thread, so the backward kernels
     # would otherwise not be matched to their range.
     torch.autograd.set_multithreading_enabled(False)
@@ -40,15 +49,17 @@ def main(N, dtype=torch.float16, device='cuda'):
     dy = .1 * torch.randn_like(x)
     x.requires_grad_(True)
 
-    for name, fn in [('triton', rms.rms_norm), ('cuda', rms.rms_norm_cuda)]:
-        # Triton compiles its kernels on the first call
-        for _ in range(WARMUP_STEPS):
-            step(f'warmup {name}', fn, x, weight, dy)
-        for _ in range(STEPS):
-            step(name, fn, x, weight, dy)
+    fn = VERSIONS[name]
+    # Triton compiles its kernels on the first call
+    for _ in range(WARMUP_STEPS):
+        step(f'warmup {name}', fn, x, weight, dy)
+    times = [step(name, fn, x, weight, dy) for _ in range(STEPS)]
+    print(f'{name} N={N}: median end-to-end time in µs')
+    for label, values in zip(['forward', 'backward', 'total'], zip(*times)):
+        print(f'  {label:<8} {median(values):7.1f}')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2:
-        sys.exit(f'usage: python {sys.argv[0]} N')
-    main(int(sys.argv[1]))
+    if len(sys.argv) != 3 or sys.argv[1] not in VERSIONS:
+        sys.exit(f'usage: python {sys.argv[0]} {{{",".join(VERSIONS)}}} N')
+    main(sys.argv[1], int(sys.argv[2]))
