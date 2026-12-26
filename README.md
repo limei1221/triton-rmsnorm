@@ -3,16 +3,26 @@
 Fused RMSNorm forward and backward kernels written in Triton, with a
 correctness check against PyTorch and forward and backward benchmarks.
 
-![RMS backward benchmark](rms-norm-backward.png)
+Throughput on an RTX 4090 with PyTorch 2.14.1 and Triton 3.8.0, for `M = 4096`
+rows in `float16`. Higher is better.
 
-*Throughput for `M = 4096` rows, `float16`, higher is better. Each measurement includes the forward and backward pass.*
+**Forward**
+
+![RMSNorm forward benchmark](rms-norm-forward.png)
+
+**Backward** (each measurement includes the forward and backward pass)
+
+![RMSNorm backward benchmark](rms-norm-backward.png)
+
+At small `N`, the Triton backward numbers are limited by the CPU time needed to
+launch the kernels, not by the kernels themselves.
 
 ## Usage
 
 Requires a CUDA GPU and a PyTorch version that has `F.rms_norm` (2.4+).
 
 ```bash
-pip install torch triton matplotlib
+pip install torch triton matplotlib pandas
 python rms-norm.py
 ```
 
