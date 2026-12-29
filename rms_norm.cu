@@ -219,10 +219,12 @@ void dispatch(c10::ScalarType dtype, int64_t N, std::initializer_list<const void
   }
 }
 
-// Call fn(CHUNKS) with the kernel's CHUNKS argument, see Row
+// Here, chunks is the runtime maximum per thread. In for_each_chunk, chunks counts the entire row.
+// The tag passed to fn carries CHUNKS, the compile-time per-thread bound (e.g. 3 rounds up to 4).
+// CHUNKS == 0 selects the dynamic loop.
 template <int VEC, typename F>
 void dispatch_chunks(int64_t N, int threads, F&& fn) {
-  const int64_t chunks = (N / VEC + threads - 1) / threads;  // per thread
+  const int64_t chunks = (N / VEC + threads - 1) / threads;
   if (VEC == 1 || chunks > 8) fn(std::integral_constant<int, 0>{});
   else if (chunks <= 1) fn(std::integral_constant<int, 1>{});
   else if (chunks <= 2) fn(std::integral_constant<int, 2>{});
@@ -246,8 +248,9 @@ void launch_forward(c10::ScalarType dtype, const void* x, void* y, const void* w
     using T = decltype(t);
     constexpr int VEC = decltype(vec)::value;
     const int threads = threads_per_row(N);
-    dispatch_chunks<VEC>(N, threads, [&](auto chunks) {
-      rms_norm_fwd_kernel<T, VEC, decltype(chunks)::value><<<M, threads, 0, stream>>>(
+    dispatch_chunks<VEC>(N, threads, [&](auto chunks_tag) {
+      constexpr int CHUNKS = decltype(chunks_tag)::value;
+      rms_norm_fwd_kernel<T, VEC, CHUNKS><<<M, threads, 0, stream>>>(
           static_cast<const T*>(x), static_cast<T*>(y), static_cast<const T*>(w), rrms, N, eps);
     });
   });
@@ -263,8 +266,9 @@ void launch_backward(c10::ScalarType dtype, void* dx, void* dw, void* partial_dw
     constexpr int VEC = decltype(vec)::value;
     constexpr int DW_THREADS = 128;
     const int threads = threads_per_row(N);
-    dispatch_chunks<VEC>(N, threads, [&](auto chunks) {
-      rms_norm_bwd_dx_kernel<T, VEC, decltype(chunks)::value><<<M, threads, 0, stream>>>(
+    dispatch_chunks<VEC>(N, threads, [&](auto chunks_tag) {
+      constexpr int CHUNKS = decltype(chunks_tag)::value;
+      rms_norm_bwd_dx_kernel<T, VEC, CHUNKS><<<M, threads, 0, stream>>>(
           static_cast<T*>(dx), static_cast<const T*>(dy), static_cast<T*>(partial_dw), static_cast<const T*>(x),
           static_cast<const T*>(w), rrms, locks, N, group_size);
     });
